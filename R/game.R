@@ -416,24 +416,87 @@ get_update_seasons <- function(update_date, season_ids = SEASON_IDS) {
   if (nzchar(season_ids)) {
     return(as.integer(strsplit(season_ids, ',', fixed = TRUE)[[1]]))
   }
-  seasons <- nhlscraper::seasons()
+  seasons  <- nhlscraper::seasons()
+  required <- c('seasonId', 'preseasonStartdate', 'startDate', 'endDate')
+  if (!nrow(seasons) || !all(required %in% names(seasons))) {
+    stop('NHL season dates unavailable; cannot determine which season to update.')
+  }
   start   <- season_date(ifelse(is.na(seasons$preseasonStartdate), seasons$startDate, seasons$preseasonStartdate))
   end     <- season_date(seasons$endDate)
   seasons$seasonId[start <= update_date & end >= update_date]
 }
 
+# Fetch completed games from weekly NHL schedules when stats listings fail.
+get_schedule_games <- function(season_ids, update_date) {
+  seasons <- nhlscraper::seasons()
+  rows    <- list(data.frame(gameId = integer(), seasonId = integer()))
+  for (season_id in season_ids) {
+    season <- seasons[which(seasons$seasonId == season_id), , drop = FALSE]
+    if (nrow(season) != 1L) {
+      stop(sprintf('Missing NHL season dates for %s.', season_id))
+    }
+    start <- season_date(ifelse(is.na(season$preseasonStartdate), season$startDate, season$preseasonStartdate))
+    end   <- min(season_date(season$endDate), update_date - 1L)
+    if (is.na(start) || is.na(end)) {
+      stop(sprintf('Invalid NHL season dates for %s.', season_id))
+    }
+    if (start > end) {
+      next
+    }
+    for (date in format(seq(start, end, by = '7 days'), '%Y-%m-%d')) {
+      schedule <- httr2::request(paste0('https://api-web.nhle.com/v1/schedule/', date)) |>
+        httr2::req_timeout(30) |>
+        httr2::req_retry(max_tries = DOWNLOAD_RETRIES, retry_on_failure = TRUE) |>
+        httr2::req_perform() |>
+        httr2::resp_body_json()
+      days     <- schedule$gameWeek
+      expected <- format(seq(as.Date(date), by = 'day', length.out = 7L), '%Y-%m-%d')
+      if (!is.list(days) || !identical(vapply(days, function(day) day$date, character(1)), expected)) {
+        stop(sprintf('Incomplete NHL schedule for week starting %s.', date))
+      }
+      for (day in days) {
+        if (!is.list(day$games) || !isTRUE(length(day$games) == day$numberOfGames)) {
+          stop(sprintf('Invalid NHL game list for %s.', day$date))
+        }
+        if (as.Date(day$date) > end) {
+          next
+        }
+        for (game in day$games) {
+          fields <- c('id', 'season', 'gameType', 'gameState')
+          if (!all(fields %in% names(game)) || any(lengths(game[fields]) != 1L)) {
+            stop(sprintf('Incomplete NHL game record for %s.', day$date))
+          }
+          if (game$season == season_id && game$gameType %in% 1:3 && game$gameState %in% c('OFF', 'FINAL')) {
+            rows[[length(rows) + 1L]] <- data.frame(gameId = game$id, seasonId = season_id)
+          }
+        }
+      }
+    }
+  }
+  unique(do.call(rbind, rows))
+}
+
 # Get completed games.
 get_completed_games <- function(season_ids, update_date) {
-  games <- nhlscraper::games()
-  games$gameDate <- as.Date(games$gameDate)
-  games <- games[
-    games$seasonId %in% season_ids &
-      games$gameTypeId %in% 1:3 &
-      games$gameStateId == 7L &
-      games$gameDate < update_date,
-    ,
-    drop = FALSE
-  ]
+  if (!length(season_ids)) {
+    return(data.frame(gameId = integer(), seasonId = integer()))
+  }
+  games    <- nhlscraper::games()
+  required <- c('gameId', 'seasonId', 'gameTypeId', 'gameStateId', 'gameDate')
+  if (!nrow(games) || !all(required %in% names(games))) {
+    message('NHL stats game listing unavailable; using weekly NHL schedules.')
+    games <- get_schedule_games(season_ids, update_date)
+  } else {
+    games$gameDate <- as.Date(games$gameDate)
+    games <- games[
+      games$seasonId %in% season_ids &
+        games$gameTypeId %in% 1:3 &
+        games$gameStateId == 7L &
+        games$gameDate < update_date,
+      ,
+      drop = FALSE
+    ]
+  }
   games[order(games$gameId), , drop = FALSE]
 }
 
